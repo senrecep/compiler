@@ -45607,6 +45607,63 @@ gea::Ref<ArrayObject<E>> sort(const gea::Ref<ArrayObject<E>>& array, const Calla
   });
 }
 
+namespace detail {
+
+/**
+ * Whether `sortDefault` can order `value` by `spellsBefore` instead of by its
+ * ToString: 0, or a magnitude in [1e-6, 2^53).
+ *
+ * In that range ToString (6.1.6.1.20) uses fixed notation, and its integer
+ * digits are the decimal digits of `floor(|value|)`: below 2^53 every integer
+ * is a double, so the shortest round-trip decimal of a non-integer cannot be
+ * an integer, and so cannot cross one. The bounds hold for the same reason:
+ * 1e-6 and 2^53 round-trip as themselves, and the shortest decimal grows with
+ * the double. NaN fails both comparisons.
+ */
+inline bool spellsInFixedNotation(double value) {
+  const double magnitude = std::fabs(value);
+  return magnitude == 0 || (magnitude >= 1e-6 && magnitude < 9007199254740992.0);
+}
+
+/**
+ * `ToString(left) < ToString(right)` by code unit, for two values that pass
+ * `spellsInFixedNotation`, without spelling them.
+ *
+ * '-' sorts before every digit, and -0 spells "0". After the sign, two
+ * spellings with the same number of integer digits compare as their values
+ * do: the fraction digits of a shortest decimal end in no zero, and an
+ * absent digit sorts before '0'. With fewer integer digits, the shorter
+ * spelling's integer digits meet the longer one's leading digits; on a tie its
+ * next character is '.' or its end, both before a digit, so it sorts first.
+ *
+ * Kept out of line: `sortDefault<double>` and `sortDefault<gea::Value>` share
+ * one copy, which costs less code on embedded targets than one per site.
+ */
+[[gnu::noinline]] inline bool spellsBefore(double left, double right) {
+  static constexpr std::uint64_t powersOfTen[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
+                                                  10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
+                                                  1000000000000000, 10000000000000000};
+  const bool leftNegative = left < 0;
+  if (leftNegative != (right < 0)) return leftNegative;
+  const double leftMagnitude = std::fabs(left);
+  const double rightMagnitude = std::fabs(right);
+  const auto leftInteger = static_cast<std::uint64_t>(leftMagnitude);
+  const auto rightInteger = static_cast<std::uint64_t>(rightMagnitude);
+  // Digits of an integer below 10^16; 0 counts as one digit, "0".
+  const auto digits = [](std::uint64_t integer) {
+    const int estimate = (std::bit_width(integer | 1) * 1233) >> 12;
+    return estimate + (integer >= powersOfTen[estimate]) + (integer == 0);
+  };
+  const int leftDigits = digits(leftInteger);
+  const int rightDigits = digits(rightInteger);
+  if (leftDigits == rightDigits) return leftMagnitude < rightMagnitude;
+  // Below 10^16 after scaling, so the products do not overflow.
+  if (leftDigits < rightDigits) return leftInteger * powersOfTen[rightDigits - leftDigits] <= rightInteger;
+  return leftInteger < rightInteger * powersOfTen[leftDigits - rightDigits];
+}
+
+}  // namespace detail
+
 /**
  * `sort()` with no comparator -- ECMA-262 23.1.3.30 step 3's default: compare
  * `ToString(x)` against `ToString(y)` by code unit. It is genuinely a STRING
@@ -45617,7 +45674,15 @@ gea::Ref<ArrayObject<E>> sort(const gea::Ref<ArrayObject<E>>& array, const Calla
  */
 template <typename E>
 gea::Ref<ArrayObject<E>> sortDefault(const gea::Ref<ArrayObject<E>>& array) {
+  // ToString of a string is that string, so a string is compared where it
+  // lies: ToString returns a copy, and past the small-string buffer each copy
+  // is a heap allocation, two to a comparison. Two numbers in fixed notation
+  // are ordered by `detail::spellsBefore` without being spelled.
   return sortIndexedProperties(array, [](const E& left, const E& right) {
+    if constexpr (std::is_same_v<E, std::string>) return gea::runtime::string::isLessThan(left, right);
+    if constexpr (std::is_same_v<E, double>) {
+      if (detail::spellsInFixedNotation(left) && detail::spellsInFixedNotation(right)) return detail::spellsBefore(left, right);
+    }
     if constexpr (std::is_same_v<E, gea::Value>) {
       // SortCompare (23.1.3.30.2) steps 2-4: a boxed `undefined` sorts after
       // every other value without being ToString'd; it is "undefined" only
@@ -45625,6 +45690,16 @@ gea::Ref<ArrayObject<E>> sortDefault(const gea::Ref<ArrayObject<E>>& array) {
       const bool leftUndefined = left.tag() == gea::Value::Tag::Undefined;
       const bool rightUndefined = right.tag() == gea::Value::Tag::Undefined;
       if (leftUndefined || rightUndefined) return !leftUndefined;
+      if (left.tag() == gea::Value::Tag::String && right.tag() == gea::Value::Tag::String) {
+        return gea::runtime::string::isLessThan(left.template as<std::string>(), right.template as<std::string>());
+      }
+      if (left.tag() == gea::Value::Tag::Number && right.tag() == gea::Value::Tag::Number) {
+        const double leftNumber = left.template as<double>();
+        const double rightNumber = right.template as<double>();
+        if (detail::spellsInFixedNotation(leftNumber) && detail::spellsInFixedNotation(rightNumber)) {
+          return detail::spellsBefore(leftNumber, rightNumber);
+        }
+      }
     }
     return gea::runtime::string::isLessThan(gea::host::detail::toString(left), gea::host::detail::toString(right));
   });
