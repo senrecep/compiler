@@ -3262,7 +3262,8 @@ export const emitBody = (
   allocationCells: ReadonlyMap<DeclarationId, AllocationCell> = new Map<DeclarationId, AllocationCell>(),
   codeFreeFieldRead: CodeFreeFieldRead = () => false,
   // The stores moved behind the reads of `dyingArguments` (`EmitContext.sunkStores`).
-  sunkStores: ReadonlyMap<IrValueId, SunkStore> = noSunkStores
+  sunkStores: ReadonlyMap<IrValueId, SunkStore> = noSunkStores,
+  exactClassValues: ReadonlySet<IrValueId> = new Set<IrValueId>()
 ): readonly CppArtifact[] => {
   // Every fact this body settles before a single line renders, computed here
   // -- from `body` and the plain, already-available inputs above -- and
@@ -3432,6 +3433,7 @@ export const emitBody = (
     conversionUses: origins.conversionUses,
     callCallees: origins.callCallees,
     objectPrototypeTests: origins.objectPrototypeTests,
+    exactClassValues,
     calleeOnlyValues: origins.calleeOnlyValues,
     recordFieldSources: origins.recordFieldSources,
     componentCalls: new Map(
